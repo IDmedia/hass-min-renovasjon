@@ -1,167 +1,163 @@
-import re
-import json
+"""Config flow for the Min Renovasjon integration."""
+
+from __future__ import annotations
+
 import logging
-import aiohttp
-from . import const
+from typing import Any
+
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 import voluptuous as vol
-from homeassistant import config_entries
+
+from .api import (
+    MAX_ADDRESS_HITS,
+    MinRenovasjonClient,
+    MinRenovasjonError,
+    async_search_addresses,
+)
+from .const import (
+    CONF_APP_KEY,
+    CONF_HOUSE_NUMBER,
+    CONF_MUNICIPALITY_NUMBER,
+    CONF_STREET_CODE,
+    CONF_STREET_NAME,
+    DEFAULT_APP_KEY,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-class GarbageCalendarConfigFlow(config_entries.ConfigFlow, domain=const.DOMAIN):
-    """Handle a config flow for Garbage Collection Calendar."""
+CONF_ADDRESS = "address"
+CONF_NEW_SEARCH = "new_search"
+
+
+def _label(address: dict[str, Any]) -> str:
+    return (
+        f"{address['adressenavn']} {address['nummer']}, "
+        f"{address['postnummer']} {address['poststed']}"
+    )
+
+
+class MinRenovasjonConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle a config flow for Min Renovasjon."""
 
     VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
+    MINOR_VERSION = 2
 
-    def __init__(self):
-        self._candidate_addresses = []
+    def __init__(self) -> None:
+        """Initialize the flow."""
+        self._candidates: list[dict[str, Any]] = []
 
-    async def async_step_user(self, user_input=None):
-        errors = {}
-        address = None
+    async def _async_search(self, query: str) -> str | None:
+        """Search addresses. Return an error key, or None on success."""
+        try:
+            addresses, total = await async_search_addresses(
+                async_get_clientsession(self.hass), query
+            )
+        except MinRenovasjonError:
+            return "cannot_connect"
+        if not addresses:
+            return "no_address_found"
+        if total > MAX_ADDRESS_HITS:
+            return "too_many_addresses"
+        self._candidates = addresses
+        return None
 
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Search for the address."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            try:
-                address = user_input["address"]
-                error, addresses = await self._address_lookup(address)
-
-                if error is not None:
-                    errors["base"] = error
-                else:
-                    self._candidate_addresses = addresses
-                    return await self.async_step_select_address()
-
-            except Exception:
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
+            if not (error := await self._async_search(user_input[CONF_ADDRESS])):
+                return await self.async_step_select_address()
+            errors["base"] = error
 
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema({
-                vol.Required("address", default=address): str
-            }),
-            errors=errors
-        )
-
-    async def async_step_select_address(self, user_input=None):
-        errors = {}
-
-        if user_input is not None:
-            try:
-                new_search = (user_input.get("new_search") or "").strip()
-                if new_search:
-                    error, addresses = await self._address_lookup(new_search)
-                    if error is not None:
-                        errors["base"] = error
-                    else:
-                        self._candidate_addresses = addresses
-                        return await self.async_step_select_address()
-                elif user_input.get("address") is not None:
-                    idx = int(user_input["address"])
-                    address_info = self._build_address_info(self._candidate_addresses[idx])
-                    error, is_supported = await self._test_address_support(address_info)
-                    if not is_supported:
-                        errors["base"] = error
-                    else:
-                        return self.async_create_entry(title="Min Renovasjon", data=address_info)
-                else:
-                    errors["base"] = "select_or_search"
-            except Exception:
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-
-        options = {
-            str(i): f"{a['adressenavn']} {a['nummer']}, {a['postnummer']} {a['poststed']}"
-            for i, a in enumerate(self._candidate_addresses)
-        }
-        return self.async_show_form(
-            step_id="select_address",
-            data_schema=vol.Schema({
-                vol.Optional("address"): vol.In(options),
-                vol.Optional("new_search"): str,
-            }),
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_ADDRESS,
+                        default=(user_input or {}).get(CONF_ADDRESS, vol.UNDEFINED),
+                    ): str
+                }
+            ),
             errors=errors,
         )
 
-    def _build_address_info(self, addr):
-        return {
-            const.CONF_STREET_NAME: addr["adressenavn"],
-            const.CONF_STREET_CODE: str(addr["adressekode"]),
-            const.CONF_HOUSE_NUMBER: str(addr["nummer"]),
-            const.CONF_MUNICIPALITY_NUMBER: str(addr["kommunenummer"]),
-            const.CONF_APP_KEY: const.DEFAULT_APP_KEY,
-        }
+    async def async_step_select_address(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pick the address from the hits, or search again."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            new_search = (user_input.get(CONF_NEW_SEARCH) or "").strip()
+            if new_search:
+                if error := await self._async_search(new_search):
+                    errors["base"] = error
+            elif (index := user_input.get(CONF_ADDRESS)) is not None:
+                return await self._async_create(self._candidates[int(index)])
+            else:
+                errors["base"] = "select_or_search"
 
-    async def _address_lookup(self, search_string: str):
-        regex = r"(.*ve)(i|g)(.*)"
-        subst = "\\1*\\3"
-        search_string = re.sub(regex, subst, search_string, 0, re.MULTILINE)
-
-        params = {
-            "sok": search_string,
-            "treffPerSide": 10,
-            "filtrer": "adresser.kommunenummer,"
-                       "adresser.adressenavn,"
-                       "adresser.adressekode,"
-                       "adresser.nummer,"
-                       "adresser.kommunenavn,"
-                       "adresser.postnummer,"
-                       "adresser.poststed",
-        }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url=const.ADDRESS_LOOKUP_URL, params=params) as resp:
-                response = await resp.read()
-                if resp.ok:
-                    data = json.loads(response.decode("UTF-8"))
-                    addresses = data["adresser"]
-
-                    if not addresses:
-                        return "no_address_found", None
-
-                    if data.get("metadata", {}).get("totaltAntallTreff", len(addresses)) > 10:
-                        return "too_many_addresses", None
-
-                    return None, addresses
-
-        return "municipality_not_customer", None
-
-    async def _test_address_support(self, address_info):
-        municipality_number = address_info[const.CONF_MUNICIPALITY_NUMBER]
-        street_name = address_info[const.CONF_STREET_NAME]
-        street_code = address_info[const.CONF_STREET_CODE]
-        house_number = address_info[const.CONF_HOUSE_NUMBER]
-        app_key = const.DEFAULT_APP_KEY
-
-        target_url = (
-            f"https://komteksky.norkart.no/MinRenovasjon.Api/api/tommekalender/"
-            f"?kommunenr={municipality_number}&gatenavn={street_name}&gatekode={street_code}&husnr={house_number}"
+        options = [
+            SelectOptionDict(value=str(i), label=_label(a))
+            for i, a in enumerate(self._candidates)
+        ]
+        return self.async_show_form(
+            step_id="select_address",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(CONF_ADDRESS): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options, mode=SelectSelectorMode.LIST
+                        )
+                    ),
+                    vol.Optional(CONF_NEW_SEARCH): str,
+                }
+            ),
+            errors=errors,
         )
-        url = f"{const.PROXY_SERVER_URL}{target_url}"
-        headers = {
-            "RenovasjonAppKey": app_key,
-            "Kommunenr": municipality_number
+
+    async def _async_create(self, address: dict[str, Any]) -> ConfigFlowResult:
+        data = {
+            CONF_STREET_NAME: address["adressenavn"],
+            CONF_STREET_CODE: str(address["adressekode"]),
+            CONF_HOUSE_NUMBER: str(address["nummer"]),
+            CONF_MUNICIPALITY_NUMBER: str(address["kommunenummer"]),
+            CONF_APP_KEY: DEFAULT_APP_KEY,
         }
+        await self.async_set_unique_id(
+            f"{data[CONF_MUNICIPALITY_NUMBER]}-{data[CONF_STREET_CODE]}"
+            f"-{data[CONF_HOUSE_NUMBER]}"
+        )
+        self._abort_if_unique_id_configured()
 
+        client = MinRenovasjonClient(
+            async_get_clientsession(self.hass),
+            municipality_number=data[CONF_MUNICIPALITY_NUMBER],
+            street_name=data[CONF_STREET_NAME],
+            street_code=data[CONF_STREET_CODE],
+            house_number=data[CONF_HOUSE_NUMBER],
+            app_key=DEFAULT_APP_KEY,
+        )
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=headers) as response:
-                    response_content = await response.text()
-
-                    if response.status != 200:
-                        return "municipality_not_customer", False
-
-                    try:
-                        calendar_data = await response.json()
-                    except aiohttp.ContentTypeError:
-                        calendar_data = json.loads(response_content)
-
-                    if not calendar_data:
-                        return "municipality_not_customer", False
-
-                    return None, True
-
-        except Exception as err:
-            _LOGGER.error(f"Error during test request: {err}")
-            return "unknown", False
+            calendar = await client.async_get_calendar()
+        except MinRenovasjonError:
+            calendar = None
+        if not calendar:
+            return self.async_show_form(
+                step_id="select_address",
+                data_schema=vol.Schema({vol.Optional(CONF_NEW_SEARCH): str}),
+                errors={"base": "municipality_not_customer"},
+            )
+        return self.async_create_entry(
+            title=f"{data[CONF_STREET_NAME]} {data[CONF_HOUSE_NUMBER]}", data=data
+        )

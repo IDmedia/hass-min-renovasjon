@@ -18,23 +18,15 @@
       }
     },
     "error": {
-      "unknown": "Unknown error occured.",
+      "unknown": "Unknown error occurred.",
+      "cannot_connect": "Could not reach the address search. Try again later.",
       "municipality_not_customer": "Selected municipality is not a customer of Min Renovasjon!",
       "no_address_found": "No address found.",
       "too_many_addresses": "Too many results. Please narrow your search.",
       "select_or_search": "Select an address from the list or enter a new search term."
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Min Renovasjon fractions",
-        "description": "Select fractions from which sensors are to be made.",
-        "data": {
-          "fraction_ids": "Fractions",
-          "date_format": "Date formatting"
-        }
-      }
+    },
+    "abort": {
+      "already_configured": "This address is already configured."
     }
   }
 }

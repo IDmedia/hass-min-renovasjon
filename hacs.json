@@ -1,6 +1,6 @@
 {
-    "name": "Min Renovasjon",
-    "domains": ["sensor"],
-    "render_readme": true,
-    "country": ["NO"]
+  "name": "Min Renovasjon",
+  "render_readme": true,
+  "country": ["NO"],
+  "homeassistant": "2025.6.0"
 }
